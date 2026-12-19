@@ -246,12 +246,21 @@ func (c *Controller[T]) cleanupNotFound(req reconcile.Request, o Object) error {
 		MetricLabelNamespace: req.Namespace,
 		MetricLabelName:      req.Name,
 	})
+	// The object is already gone, so o was never filled in by a Get and has no name, namespace or UID.
+	// Record events against the last copy of the object we observed while it was terminating, so the
+	// event's involvedObject points at the object that was finalized.
+	eventObj := o
 	if obj, ok := c.terminatingObjects.LoadAndDelete(req); ok {
 		c.TerminationDuration.Observe(time.Since(obj.(Object).GetDeletionTimestamp().Time).Seconds(), c.toAdditionalMetricLabels(obj.(Object)))
+		eventObj = obj.(Object)
+	} else {
+		// We never observed the object terminating, so the request key is all we know about it
+		o.SetName(req.Name)
+		o.SetNamespace(req.Namespace)
 	}
 	if finalizers, ok := c.observedFinalizers.LoadAndDelete(req); ok {
 		for _, finalizer := range finalizers.([]string) {
-			c.eventRecorder.Event(o, v1.EventTypeNormal, "Finalized", fmt.Sprintf("Finalized %s", finalizer))
+			c.eventRecorder.Event(eventObj, v1.EventTypeNormal, "Finalized", fmt.Sprintf("Finalized %s", finalizer))
 		}
 	}
 	return nil

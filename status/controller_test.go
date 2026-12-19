@@ -17,6 +17,7 @@ import (
 	"github.com/samber/lo"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,6 +52,39 @@ func (spy *spyClient) reset() {
 	spy.mu.Lock()
 	defer spy.mu.Unlock()
 	spy.unstructuredGets = 0
+}
+
+// capturedEvent is an event recorded by objectRecorder, along with the object it was recorded against
+type capturedEvent struct {
+	object client.Object
+	reason string
+}
+
+// objectRecorder is a record.EventRecorder that keeps the object each event was recorded against,
+// so tests can check what the event's involvedObject will point at.
+type objectRecorder struct {
+	mu     sync.Mutex
+	events []capturedEvent
+}
+
+func (r *objectRecorder) Event(object runtime.Object, _, reason, _ string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, capturedEvent{object: object.(client.Object), reason: reason})
+}
+
+func (r *objectRecorder) Eventf(object runtime.Object, eventtype, reason, _ string, _ ...interface{}) {
+	r.Event(object, eventtype, reason, "")
+}
+
+func (r *objectRecorder) AnnotatedEventf(object runtime.Object, _ map[string]string, eventtype, reason, _ string, _ ...interface{}) {
+	r.Event(object, eventtype, reason, "")
+}
+
+func (r *objectRecorder) withReason(reason string) []capturedEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return lo.Filter(r.events, func(e capturedEvent, _ int) bool { return e.reason == reason })
 }
 
 var _ = Describe("Controller", func() {
@@ -101,6 +135,54 @@ var _ = Describe("Controller", func() {
 		metric = GetMetric("operator_customobject_termination_duration_seconds", map[string]string{})
 		Expect(metric).ToNot(BeNil())
 		Expect(metric.GetHistogram().GetSampleCount()).To(BeNumerically(">", 0))
+	})
+	It("should reference the finalized object in Finalized events after the object is gone", func() {
+		metrics.Registry = prometheus.NewRegistry()
+		objRecorder := &objectRecorder{}
+		controller = status.NewController[*test.CustomObject](kubeClient, objRecorder)
+
+		// The fake client doesn't assign UIDs, so set one ourselves
+		uid := types.UID("finalized-object-uid")
+		testObject := test.Object(&test.CustomObject{ObjectMeta: metav1.ObjectMeta{UID: uid}})
+		ExpectApplied(ctx, kubeClient, testObject)
+		ExpectDeletionTimestampSet(ctx, kubeClient, testObject)
+		ExpectReconciled(ctx, controller, testObject)
+		Expect(testObject.GetUID()).To(Equal(uid))
+
+		// Removing the last finalizer deletes the object, so the next reconcile can't find it
+		mergeFrom := client.MergeFrom(testObject.DeepCopyObject().(client.Object))
+		testObject.SetFinalizers([]string{})
+		Expect(client.IgnoreNotFound(kubeClient.Patch(ctx, testObject, mergeFrom))).To(Succeed())
+		ExpectReconciled(ctx, controller, testObject)
+
+		events := objRecorder.withReason("Finalized")
+		Expect(events).To(HaveLen(1))
+		Expect(events[0].object.GetName()).To(Equal(testObject.Name))
+		Expect(events[0].object.GetNamespace()).To(Equal(testObject.Namespace))
+		Expect(events[0].object.GetUID()).To(Equal(uid))
+	})
+	It("should fall back to the request's name and namespace in Finalized events when termination wasn't observed", func() {
+		metrics.Registry = prometheus.NewRegistry()
+		objRecorder := &objectRecorder{}
+		controller = status.NewController[*test.CustomObject](kubeClient, objRecorder)
+
+		testObject := test.Object(&test.CustomObject{})
+		testObject.SetFinalizers([]string{"testing/finalizer"})
+		ExpectApplied(ctx, kubeClient, testObject)
+		ExpectReconciled(ctx, controller, testObject)
+
+		// Delete the object and remove its finalizer without the controller seeing it terminate
+		Expect(kubeClient.Delete(ctx, testObject)).To(Succeed())
+		Expect(kubeClient.Get(ctx, client.ObjectKeyFromObject(testObject), testObject)).To(Succeed())
+		mergeFrom := client.MergeFrom(testObject.DeepCopyObject().(client.Object))
+		testObject.SetFinalizers([]string{})
+		Expect(client.IgnoreNotFound(kubeClient.Patch(ctx, testObject, mergeFrom))).To(Succeed())
+		ExpectReconciled(ctx, controller, testObject)
+
+		events := objRecorder.withReason("Finalized")
+		Expect(events).To(HaveLen(1))
+		Expect(events[0].object.GetName()).To(Equal(testObject.Name))
+		Expect(events[0].object.GetNamespace()).To(Equal(testObject.Namespace))
 	})
 	It("should label transition_seconds with the destination status a condition transitioned to", func() {
 		testObject := test.Object(&test.CustomObject{})
